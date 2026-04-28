@@ -1,0 +1,163 @@
+name: Daily World News Shorts
+
+on:
+  schedule:
+    - cron: "30 21 * * *"   # 06:30 JST
+    - cron: "30 2 * * *"    # 11:30 JST
+    - cron: "30 7 * * *"    # 16:30 JST
+    - cron: "0 10 * * *"    # 19:00 JST
+    - cron: "30 12 * * *"   # 21:30 JST
+  workflow_dispatch:
+    inputs:
+      video_id:
+        description: '元動画YouTube ID（空欄でTOP1自動選定）'
+        required: false
+      source_name:
+        description: '元動画ソース名（video_id指定時のみ）'
+        required: false
+      privacy:
+        description: '公開設定'
+        required: true
+        default: 'private'
+        type: choice
+        options: [private, unlisted, public]
+      publish_at_jst:
+        description: '公開時刻 JST(HH:MM、空白/auto で 現在+30分)'
+        required: false
+        default: 'auto'
+
+env:
+  DEFAULT_PUBLISH_AT_JST: "auto"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: world-news-generation
+  cancel-in-progress: false
+
+jobs:
+  generate-and-upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    services:
+      voicevox:
+        image: voicevox/voicevox_engine:cpu-ubuntu22.04-latest
+        ports:
+          - 50021:50021
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install ffmpeg + system deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ffmpeg fonts-noto-cjk
+
+      - name: Install Python deps
+        run: pip install -r requirements.txt
+
+      - name: Wait for VOICEVOX
+        run: |
+          for i in {1..90}; do
+            if curl -sf http://localhost:50021/version >/dev/null 2>&1; then
+              echo "VOICEVOX ready"; exit 0
+            fi
+            sleep 4
+          done
+          echo "VOICEVOX timeout"; exit 1
+
+      - name: Write secrets
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          YOUTUBE_CLIENT_SECRET_JSON: ${{ secrets.YOUTUBE_CLIENT_SECRET_JSON }}
+          YOUTUBE_TOKEN_JSON: ${{ secrets.YOUTUBE_TOKEN_JSON }}
+        run: |
+          cat > .env <<EOF
+          ANTHROPIC_API_KEY=$ANTHROPIC_API_KEY
+          EOF
+          printf '%s' "$YOUTUBE_CLIENT_SECRET_JSON" > client_secret.json
+          printf '%s' "$YOUTUBE_TOKEN_JSON" > token.json
+
+      - name: Generate video
+        run: |
+          if [ -n "${{ github.event.inputs.video_id }}" ]; then
+            python main.py --video-id "${{ github.event.inputs.video_id }}" \
+              --source-name "${{ github.event.inputs.source_name }}"
+          else
+            python main.py
+          fi
+
+      - name: Find latest run dir
+        id: rundir
+        run: |
+          RUN_DIR=$(ls -1tdr output/videos/*/ | tail -1)
+          echo "path=$RUN_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Determine privacy
+        id: privacy
+        run: |
+          P='${{ github.event.inputs.privacy }}'
+          if [ -z "$P" ]; then P=private; fi
+          echo "value=$P" >> "$GITHUB_OUTPUT"
+
+      - name: Compute schedule timestamp
+        id: schedule
+        run: |
+          PUB='${{ github.event.inputs.publish_at_jst }}'
+          if [ -z "$PUB" ]; then PUB="$DEFAULT_PUBLISH_AT_JST"; fi
+          if [ -z "$PUB" ]; then
+            echo "value=" >> "$GITHUB_OUTPUT"
+            echo "skip=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          NOW_JST=$(TZ=Asia/Tokyo date +%s)
+          if [ "$PUB" = "auto" ]; then
+            TARGET=$((NOW_JST + 1800))
+          else
+            TARGET=$(TZ=Asia/Tokyo date -d "today $PUB" +%s 2>/dev/null \
+                     || TZ=Asia/Tokyo date -d "$PUB" +%s)
+            if [ "$TARGET" -le "$NOW_JST" ]; then
+              TARGET=$(TZ=Asia/Tokyo date -d "tomorrow $PUB" +%s)
+            fi
+          fi
+          ISO=$(TZ=Asia/Tokyo date -d "@$TARGET" --rfc-3339=seconds | sed 's/ /T/')
+          echo "value=$ISO" >> "$GITHUB_OUTPUT"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Upload to YouTube
+        run: |
+          if [ "${{ steps.schedule.outputs.skip }}" = "true" ]; then
+            python youtube_upload.py "${{ steps.rundir.outputs.path }}" \
+              --privacy "${{ steps.privacy.outputs.value }}"
+          else
+            python youtube_upload.py "${{ steps.rundir.outputs.path }}" \
+              --privacy private \
+              --schedule "${{ steps.schedule.outputs.value }}"
+          fi
+
+      - name: Save outputs (debug)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: video-${{ github.run_id }}
+          path: ${{ steps.rundir.outputs.path }}
+          retention-days: 7
+
+      - name: Commit posted_history.json
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet posted_history.json; then
+            echo "no changes"
+          else
+            git add posted_history.json
+            git commit -m "chore: update posted_history (run ${{ github.run_id }})"
+            git push
+          fi

@@ -1,0 +1,18 @@
+.env
+__pycache__/
+*.pyc
+output/
+
+# YouTube OAuth (Secrets管理)
+client_secret.json
+token.json
+token_*.json
+
+# 一時ファイル
+*_TEMP_MPY_*
+*TEMP_MPY*
+*.srt
+*.vtt
+
+# 投稿履歴は別ブランチでコミット
+# posted_history.json はトラックする
